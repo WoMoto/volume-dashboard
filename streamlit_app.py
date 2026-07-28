@@ -40,11 +40,12 @@ COL_EXCLUDED = 8   # H
 COL_MEMO = 9       # I
 COL_LAST_30D_VOL = 10       # J
 COL_LAST_30D_UPDATED = 11   # K
+COL_TELEGRAM_ID = 12        # L
 
 LEDGER_COLS = [
     "트뷰 닉네임", "구분", "트레이딩룸 입장일", "입장시드",
     "지표 지급날짜", "실제 입장확인", "제외일", "메모",
-    "최근 30일 거래량", "갱신일시",
+    "최근 30일 거래량", "갱신일시", "텔레그램 아이디",
 ]
 GUBUN_OPTIONS = ["트레이딩룸+지표", "트레이딩룸만", "지표만", "제외"]
 
@@ -256,18 +257,22 @@ def build_uid_row_map(ws):
     }
 
 
-def append_new_member(ws, uid, nickname, gubun, seed, memo):
+def append_new_member(ws, uid, nickname, gubun, seed, memo, telegram_id=""):
     """신규 UID: 새 행으로 추가. 구분에 따라 D/F/H 자동."""
     today = _today_str()
     room_date = today if "트레이딩룸" in gubun else ""
     ind_date = today if "지표" in gubun else ""
     excl_date = today if gubun == "제외" else ""
-    new_row = [uid, nickname, gubun, room_date, seed, ind_date, "", excl_date, memo]
+    # A=UID, B=닉, C=구분, D=입장일, E=시드, F=지표일, G="", H=제외일, I=메모,
+    # J="", K="", L=텔레그램
+    new_row = [uid, nickname, gubun, room_date, seed, ind_date, "",
+               excl_date, memo, "", "", telegram_id]
     ws.append_row(new_row, value_input_option="USER_ENTERED")
 
 
 def upgrade_existing_member(ws, uid, existing, adding_gubun,
-                            nickname_input, seed_input, memo_input):
+                            nickname_input, seed_input, memo_input,
+                            telegram_id_input=""):
     """
     기존 UID: 필요한 칸만 업데이트.
     - 폼 입력값 있으면 덮어쓰기, 비었으면 기존 유지
@@ -299,6 +304,11 @@ def upgrade_existing_member(ws, uid, existing, adding_gubun,
     if memo_input.strip():
         if memo_input.strip() != existing.get("메모", "").strip():
             col_updates.append((COL_MEMO, memo_input.strip()))
+
+    # 텔레그램 아이디: 입력값 있으면 덮어쓰기
+    if telegram_id_input.strip():
+        if telegram_id_input.strip() != existing.get("텔레그램 아이디", "").strip():
+            col_updates.append((COL_TELEGRAM_ID, telegram_id_input.strip()))
 
     # 날짜 자동: 비어있을 때만
     today = _today_str()
@@ -598,17 +608,21 @@ with st.expander("➕ 신규 멤버 추가하기 / 기존 멤버 업그레이드
         nm_nick = st.text_input("트뷰 닉네임")
         nm_gubun = st.selectbox("구분 *", GUBUN_OPTIONS)
         nm_seed = st.text_input("입장시드 (트레이딩룸 관련일 때만)")
+        nm_telegram = st.text_input("텔레그램 아이디 * (예: @kimtrader)")
         nm_memo = st.text_input("메모")
         submitted = st.form_submit_button("✅ 통합대장에 반영", type="primary")
 
     if submitted:
         uid_clean = nm_uid.strip()
+        telegram_clean = nm_telegram.strip()
         if not uid_clean:
             st.error("UID를 입력하세요.")
         elif not uid_clean.isdigit():
             st.error("UID는 숫자만 가능해요.")
         elif not (15 <= len(uid_clean) <= 18):
             st.error(f"UID는 15~18자리여야 해요. (현재 {len(uid_clean)}자리)")
+        elif not telegram_clean:
+            st.error("텔레그램 아이디를 입력하세요.")
         else:
             try:
                 ws = get_worksheet()
@@ -625,7 +639,7 @@ with st.expander("➕ 신규 멤버 추가하기 / 기존 멤버 업그레이드
                     else:
                         status, before, after = upgrade_existing_member(
                             ws, uid_clean, existing, nm_gubun,
-                            nm_nick, nm_seed, nm_memo
+                            nm_nick, nm_seed, nm_memo, nm_telegram
                         )
                         load_ledger.clear()
                         if status == "no_change":
@@ -634,7 +648,7 @@ with st.expander("➕ 신규 멤버 추가하기 / 기존 멤버 업그레이드
                                 f"변경사항 없음."
                             )
                         elif before == after:
-                            # 구분은 그대로지만 다른 칸(닉네임/시드/메모)만 갱신된 경우
+                            # 구분은 그대로지만 다른 칸(닉네임/시드/메모/텔레그램)만 갱신된 경우
                             st.success(
                                 f"✅ {uid_clean} 정보 업데이트 완료 (구분: {after} 유지)"
                             )
@@ -646,7 +660,8 @@ with st.expander("➕ 신규 멤버 추가하기 / 기존 멤버 업그레이드
                 else:
                     append_new_member(
                         ws, uid_clean, nm_nick.strip(), nm_gubun,
-                        nm_seed.strip(), nm_memo.strip()
+                        nm_seed.strip(), nm_memo.strip(),
+                        telegram_id=nm_telegram.strip()
                     )
                     load_ledger.clear()
                     st.success(
@@ -761,6 +776,7 @@ if st.button("조회", type="primary"):
                 "지표 지급날짜": lg.get("지표 지급날짜") or "-",
                 "실제 입장확인": lg.get("실제 입장확인") or "-",
                 "제외일": lg.get("제외일") or "-",
+                "텔레그램 아이디": lg.get("텔레그램 아이디") or "-",
                 "메모": lg.get("메모") or "-",
             })
             results.append(row)
@@ -902,6 +918,7 @@ if st.session_state.get("last_results"):
                     "트뷰 닉네임": lg.get("트뷰 닉네임", ""),
                     "구분": lg.get("구분", ""),
                     "입장시드": lg.get("입장시드", ""),
+                    "텔레그램 아이디": lg.get("텔레그램 아이디", ""),
                 })
             edit_df_before = pd.DataFrame(edit_rows)
 
@@ -946,6 +963,11 @@ if st.session_state.get("last_results"):
                     new_seed = str(edited.iloc[i]["입장시드"]).strip()
                     if new_seed != orig_seed:
                         col_updates.append((COL_SEED, new_seed))
+
+                    orig_tg = str(edit_df_before.iloc[i]["텔레그램 아이디"]).strip()
+                    new_tg = str(edited.iloc[i]["텔레그램 아이디"]).strip()
+                    if new_tg != orig_tg:
+                        col_updates.append((COL_TELEGRAM_ID, new_tg))
 
                     orig_gubun = str(edit_df_before.iloc[i]["구분"]).strip()
                     new_gubun = str(edited.iloc[i]["구분"]).strip()
