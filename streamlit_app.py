@@ -606,9 +606,9 @@ with st.expander("➕ 신규 멤버 추가하기 / 기존 멤버 업그레이드
         )
         nm_uid = st.text_input("UID *")
         nm_telegram = st.text_input("텔레그램 아이디 * (예: @kimtrader)")
-        nm_nick = st.text_input("트뷰 닉네임")
         nm_gubun = st.selectbox("구분 *", GUBUN_OPTIONS)
         nm_seed = st.text_input("입장시드 (트레이딩룸 관련일 때만)")
+        nm_nick = st.text_input("트뷰 닉네임")
         nm_memo = st.text_input("메모")
         submitted = st.form_submit_button("✅ 통합대장에 반영", type="primary")
 
