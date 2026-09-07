@@ -56,7 +56,11 @@ KST = timezone(timedelta(hours=9))
 
 # 우리 소속으로 인정할 어필리에이트 코드 목록
 # (K2110 같은 하위 인플루언서 코드는 여기 넣지 않음)
-OUR_AFFILIATE_CODES = {"41888826", "BULDAN", "DANTARANG"}
+# - 41888826: 계정A 메인
+# - BULDAN: 계정B 메인
+# - DANTARANG: 계정A 하위 sub
+# - TRADFIEVENT: 계정B 하위 sub
+OUR_AFFILIATE_CODES = {"41888826", "BULDAN", "DANTARANG", "TRADFIEVENT"}
 
 
 def _today_str():
@@ -503,6 +507,75 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
     }
 
 
+def parse_ledger_date(s):
+    """시트 날짜 문자열을 date로 파싱. 실패시 None."""
+    import re
+    s = str(s).strip()
+    if not s or s == "-":
+        return None
+    m = re.match(r'(\d{4})\D+(\d{1,2})\D+(\d{1,2})', s)
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+    except ValueError:
+        return None
+
+
+def aggregate_flow(dates_in, period="week"):
+    """
+    유입 date 리스트 → 기간별 집계 rows.
+    period: 'week' (월요일 시작) | 'month'
+    """
+    from datetime import timedelta as _td
+    if not dates_in:
+        return []
+
+    min_date = min(dates_in)
+    today = datetime.now(KST).date()
+    max_date = max(today, max(dates_in))
+
+    def bucket(d):
+        if period == "week":
+            return d - _td(days=d.weekday())
+        return d.replace(day=1)
+
+    def next_bucket(b):
+        if period == "week":
+            return b + _td(days=7)
+        if b.month == 12:
+            return b.replace(year=b.year + 1, month=1)
+        return b.replace(month=b.month + 1)
+
+    in_counts = {}
+    for d in dates_in:
+        b = bucket(d)
+        in_counts[b] = in_counts.get(b, 0) + 1
+
+    def rate(cur, prev):
+        if prev is None or prev == 0:
+            return "-"
+        pct = (cur - prev) / prev * 100
+        sign = "+" if pct > 0 else ""
+        return f"{sign}{pct:.0f}%"
+
+    rows = []
+    b = bucket(min_date)
+    end = bucket(max_date)
+    prev_i = None
+    while b <= end:
+        i = in_counts.get(b, 0)
+        label = b.strftime("%Y-%m-%d") if period == "week" else b.strftime("%Y-%m")
+        rows.append({
+            "기간": label,
+            "유입": i,
+            "유입 변동률": rate(i, prev_i),
+        })
+        prev_i = i
+        b = next_bucket(b)
+    return rows
+
+
 # ═══════════════════════════════════════════
 # 메인
 # ═══════════════════════════════════════════
@@ -589,6 +662,46 @@ with st.expander(f"📡 최근 30일 거래량 스캔 — 마지막 갱신: {_la
                     st.caption("실패 페이지가 있으면 다시 스캔하면 이어서 채워집니다.")
             except Exception as e:
                 st.error(f"스캔 실패: {e}")
+
+
+# ─── 📊 트레이딩룸 유입 추이 ───
+with st.expander("📊 트레이딩룸 유입 추이"):
+    st.caption(
+        "통합대장의 D열(트레이딩룸 입장일)로 주별·월별 유입 집계. "
+        "대상: 구분이 '트레이딩룸+지표', '트레이딩룸만', '제외'인 회원."
+    )
+
+    _entry_dates = []
+    _fail_entry = 0
+    for _uid, _info in ledger.items():
+        if _info.get("구분") not in ("트레이딩룸+지표", "트레이딩룸만", "제외"):
+            continue
+        _d = _info.get("트레이딩룸 입장일", "")
+        if _d and _d != "-":
+            _parsed = parse_ledger_date(_d)
+            if _parsed:
+                _entry_dates.append(_parsed)
+            else:
+                _fail_entry += 1
+
+    if _fail_entry:
+        st.warning(f"⚠️ 입장일 파싱 실패: {_fail_entry}건 (집계에서 제외됨)")
+
+    tab_week, tab_month = st.tabs(["📅 주별 (월요일 시작)", "📆 월별"])
+    with tab_week:
+        _rows_w = aggregate_flow(_entry_dates, period="week")
+        if _rows_w:
+            _rows_w.reverse()  # 최근이 위
+            st.dataframe(pd.DataFrame(_rows_w), use_container_width=True, hide_index=True)
+        else:
+            st.info("집계할 데이터가 없어요.")
+    with tab_month:
+        _rows_m = aggregate_flow(_entry_dates, period="month")
+        if _rows_m:
+            _rows_m.reverse()
+            st.dataframe(pd.DataFrame(_rows_m), use_container_width=True, hide_index=True)
+        else:
+            st.info("집계할 데이터가 없어요.")
 
 
 # ─── 신규 멤버 추가 / 업그레이드 ───
