@@ -40,11 +40,12 @@ COL_EXCLUDED = 8   # H
 COL_TELEGRAM_ID = 9         # I (메모 자리 대체)
 COL_LAST_30D_VOL = 10       # J
 COL_LAST_30D_UPDATED = 11   # K
+COL_DEPOSIT = 12            # L (누적 입금액)
 
 LEDGER_COLS = [
     "트뷰 닉네임", "구분", "트레이딩룸 입장일", "입장시드",
     "지표 지급날짜", "실제 입장확인", "제외일", "텔레그램 아이디",
-    "최근 30일 거래량", "갱신일시",
+    "최근 30일 거래량", "갱신일시", "누적 입금액",
 ]
 GUBUN_OPTIONS = ["트레이딩룸+지표", "트레이딩룸만", "지표만", "제외"]
 
@@ -398,16 +399,62 @@ def scan_duplicates(ws):
 
 
 def _save_last_30d_chunk(ws, matched_map, uid_to_row, now_str):
-    """매칭된 UID들의 최근 30일 거래량·갱신일시 배치 저장."""
+    """매칭된 UID들의 최근 30일 거래량·갱신일시·누적 입금액 배치 저장."""
     updates = []
-    for uid, vol in matched_map.items():
+    for uid, data in matched_map.items():
         row = uid_to_row.get(uid)
         if row is None:
             continue
+        vol = data["vol"] if isinstance(data, dict) else data
+        dep = data.get("dep") if isinstance(data, dict) else None
         vol_cell = gspread.utils.rowcol_to_a1(row, COL_LAST_30D_VOL)
         upd_cell = gspread.utils.rowcol_to_a1(row, COL_LAST_30D_UPDATED)
         updates.append({"range": vol_cell, "values": [[f"{vol:.2f}"]]})
         updates.append({"range": upd_cell, "values": [[now_str]]})
+        if dep is not None:
+            dep_cell = gspread.utils.rowcol_to_a1(row, COL_DEPOSIT)
+            updates.append({"range": dep_cell, "values": [[f"{dep:.2f}"]]})
+    if updates:
+        ws.batch_update(updates)
+
+
+def _write_deposit_distribution(ws, deposits, uid_to_row):
+    """L열 하단에 누적 입금액 분포 기입."""
+    buckets = [
+        1_000_000, 500_000, 300_000, 200_000, 100_000,
+        70_000, 50_000, 30_000, 20_000, 15_000,
+        10_000, 7_000, 5_000, 3_000, 2_000,
+        1_000, 500, 300, 100,
+    ]
+    now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    non_zero = [d for d in deposits if d > 0]
+    zero_cnt = sum(1 for d in deposits if d == 0)
+
+    lines = [
+        "━━━━━━━━━━━━━━━━━",
+        f"누적 입금액 분포 ({len(deposits)}명)",
+        f"갱신: {now_str}",
+        "━━━━━━━━━━━━━━━━━",
+    ]
+    for b in buckets:
+        cnt = sum(1 for d in deposits if d >= b)
+        lines.append(f"${b:,} 이상: {cnt}명")
+    lines.append(f"$0 초과: {len(non_zero)}명")
+    lines.append(f"$0 (미입금): {zero_cnt}명")
+
+    max_data_row = max(uid_to_row.values()) if uid_to_row else 1
+    start_row = max_data_row + 5
+
+    # 기존 분포 영역 지우기 (여유있게)
+    try:
+        ws.batch_clear([f"L{start_row}:L{start_row + 40}"])
+    except Exception:
+        pass
+
+    updates = []
+    for i, line in enumerate(lines):
+        cell = f"L{start_row + i}"
+        updates.append({"range": cell, "values": [[line]]})
     if updates:
         ws.batch_update(updates)
 
@@ -415,8 +462,9 @@ def _save_last_30d_chunk(ws, matched_map, uid_to_row, now_str):
 def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
                           progress_bar=None, status_area=None):
     """
-    전체 회원 스캔 후 target_uids 매칭 → 시트 J/K열 저장.
+    전체 회원 스캔 후 target_uids 매칭 → 시트 J/K/L열 저장.
     페이지 청크마다 즉시 저장 (안전장치).
+    스캔 끝나면 L열 하단에 누적 입금액 분포 기입.
     """
     import time as _time
     now_str = datetime.now(KST).strftime("%Y. %m. %d %H:%M")
@@ -440,7 +488,7 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
     if total_pages_all == 0:
         return {"matched": 0, "pages_done": 0, "failed_pages": []}
 
-    matched_map = {}      # uid -> volume (최신값 유지)
+    matched_map = {}      # uid -> {"vol": ..., "dep": ...}
     pending = {}          # 저장 대기 (청크 저장용)
     failed_pages = []
     pages_done = 0
@@ -464,8 +512,9 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
                     uid = str(r.get("uid", "")).strip()
                     if uid in target_uids:
                         vol = _safe_float(r.get("totalVol"))
-                        matched_map[uid] = vol
-                        pending[uid] = vol
+                        dep = _safe_float(r.get("depAmt"))
+                        matched_map[uid] = {"vol": vol, "dep": dep}
+                        pending[uid] = {"vol": vol, "dep": dep}
             else:
                 failed_pages.append((acc["name"], page_num))
 
@@ -498,6 +547,14 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
     # 남은 것 저장
     if pending:
         _save_last_30d_chunk(ws, pending, uid_to_row, now_str)
+
+    # 누적 입금액 분포 기입
+    try:
+        all_deposits = [v["dep"] for v in matched_map.values()]
+        _write_deposit_distribution(ws, all_deposits, uid_to_row)
+    except Exception as e:
+        if status_area:
+            status_area.warning(f"분포 기입 실패: {e}")
 
     return {
         "matched": len(matched_map),
@@ -604,26 +661,6 @@ with col_btn:
     if st.button("🔄 대장 새로고침"):
         load_ledger.clear()
         st.rerun()
-
-# ─── [임시] /list 응답 raw 확인 (depAmt 필드 검증용) ───
-with st.expander("🧪 [임시] /list raw 응답 확인 (depAmt 필드 검증)"):
-    st.caption(
-        "periodType 바꿔가며 /list 응답을 그대로 보여줌. "
-        "depAmt 필드가 periodType에 영향받는지, 어떤 periodType에서도 전체 누적인지 확인용."
-    )
-    col1, col2 = st.columns(2)
-    with col1:
-        test_pt = st.selectbox("periodType",
-            ["last_30d", "total", "this_month", "last_month", "last_7d", "today", "this_week"],
-            key="test_pt")
-    with col2:
-        test_page_n = st.number_input("page", min_value=1, value=1, key="test_page_n")
-    if st.button("🧪 호출", key="test_depamt_btn"):
-        for acc in accounts:
-            st.markdown(f"**계정 {acc['name']} / periodType={test_pt} / page={test_page_n}**")
-            with st.spinner("호출 중..."):
-                result = call_invitee_list_page(acc, page=int(test_page_n), limit=3, periodType=test_pt)
-            st.json(result)
 
 # ─── 📡 최근 30일 거래량 스캔 ───
 # 스캔 대상: 통합대장에서 트레이딩룸 관련 UID만 매칭
