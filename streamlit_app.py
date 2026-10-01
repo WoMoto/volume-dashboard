@@ -399,21 +399,30 @@ def scan_duplicates(ws):
 
 
 def _save_last_30d_chunk(ws, matched_map, uid_to_row, now_str):
-    """매칭된 UID들의 최근 30일 거래량·갱신일시·누적 입금액 배치 저장."""
+    """매칭된 UID들의 최근 30일 거래량·갱신일시 배치 저장."""
     updates = []
     for uid, data in matched_map.items():
         row = uid_to_row.get(uid)
         if row is None:
             continue
         vol = data["vol"] if isinstance(data, dict) else data
-        dep = data.get("dep") if isinstance(data, dict) else None
         vol_cell = gspread.utils.rowcol_to_a1(row, COL_LAST_30D_VOL)
         upd_cell = gspread.utils.rowcol_to_a1(row, COL_LAST_30D_UPDATED)
         updates.append({"range": vol_cell, "values": [[f"{vol:.2f}"]]})
         updates.append({"range": upd_cell, "values": [[now_str]]})
-        if dep is not None:
-            dep_cell = gspread.utils.rowcol_to_a1(row, COL_DEPOSIT)
-            updates.append({"range": dep_cell, "values": [[f"{dep:.2f}"]]})
+    if updates:
+        ws.batch_update(updates)
+
+
+def _save_deposit_chunk(ws, matched_map, uid_to_row):
+    """매칭된 UID들의 누적 입금액을 L열에 배치 저장."""
+    updates = []
+    for uid, dep in matched_map.items():
+        row = uid_to_row.get(uid)
+        if row is None:
+            continue
+        dep_cell = gspread.utils.rowcol_to_a1(row, COL_DEPOSIT)
+        updates.append({"range": dep_cell, "values": [[f"{dep:.2f}"]]})
     if updates:
         ws.batch_update(updates)
 
@@ -462,9 +471,8 @@ def _write_deposit_distribution(ws, deposits, uid_to_row):
 def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
                           progress_bar=None, status_area=None):
     """
-    전체 회원 스캔 후 target_uids 매칭 → 시트 J/K/L열 저장.
+    전체 회원 스캔 후 target_uids 매칭 → 시트 J/K열 저장 (최근 30일 거래량).
     페이지 청크마다 즉시 저장 (안전장치).
-    스캔 끝나면 L열 하단에 누적 입금액 분포 기입.
     """
     import time as _time
     now_str = datetime.now(KST).strftime("%Y. %m. %d %H:%M")
@@ -473,7 +481,7 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
     # 각 계정별 총 페이지 수 파악 (page=1 호출)
     account_pages = []
     for acc in accounts:
-        first = call_invitee_list_page(acc, page=1, limit=100)
+        first = call_invitee_list_page(acc, page=1, limit=100, periodType="last_30d")
         if first.get("code") != "0":
             if status_area:
                 status_area.warning(
@@ -488,8 +496,8 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
     if total_pages_all == 0:
         return {"matched": 0, "pages_done": 0, "failed_pages": []}
 
-    matched_map = {}      # uid -> {"vol": ..., "dep": ...}
-    pending = {}          # 저장 대기 (청크 저장용)
+    matched_map = {}      # uid -> volume
+    pending = {}
     failed_pages = []
     pages_done = 0
     start = _time.time()
@@ -498,29 +506,26 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
         if total == 0:
             continue
 
-        # 첫 페이지 처리 (이미 받아둔 응답)
         pages_to_iter = [(1, first)]
         for page in range(2, total + 1):
             pages_to_iter.append((page, None))
 
         for page_num, cached_resp in pages_to_iter:
             resp = cached_resp if cached_resp is not None else \
-                call_invitee_list_page(acc, page=page_num, limit=100)
+                call_invitee_list_page(acc, page=page_num, limit=100, periodType="last_30d")
 
             if resp.get("code") == "0":
                 for r in resp.get("data", []):
                     uid = str(r.get("uid", "")).strip()
                     if uid in target_uids:
                         vol = _safe_float(r.get("totalVol"))
-                        dep = _safe_float(r.get("depAmt"))
-                        matched_map[uid] = {"vol": vol, "dep": dep}
-                        pending[uid] = {"vol": vol, "dep": dep}
+                        matched_map[uid] = vol
+                        pending[uid] = vol
             else:
                 failed_pages.append((acc["name"], page_num))
 
             pages_done += 1
 
-            # 진행률 갱신 (매 5페이지)
             if pages_done % 5 == 0 or pages_done == total_pages_all:
                 pct = pages_done / total_pages_all
                 elapsed = _time.time() - start
@@ -533,7 +538,6 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
                 if status_area is not None:
                     status_area.markdown(msg)
 
-            # 청크 단위로 시트 저장
             if pages_done % chunk_pages == 0 and pending:
                 try:
                     _save_last_30d_chunk(ws, pending, uid_to_row, now_str)
@@ -542,15 +546,103 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
                     if status_area:
                         status_area.warning(f"중간 저장 실패 (재시도 예정): {e}")
 
-            _time.sleep(0.05)  # rate limit 완화
+            _time.sleep(0.05)
 
-    # 남은 것 저장
     if pending:
         _save_last_30d_chunk(ws, pending, uid_to_row, now_str)
 
-    # 누적 입금액 분포 기입
+    return {
+        "matched": len(matched_map),
+        "pages_done": pages_done,
+        "failed_pages": failed_pages,
+        "updated_at": now_str,
+    }
+
+
+def scan_total_deposits(accounts, target_uids, ws, chunk_pages=100,
+                        progress_bar=None, status_area=None):
+    """
+    전체 회원 스캔 후 target_uids 매칭 → L열에 누적 입금액 저장 (periodType=total).
+    스캔 끝나면 L열 하단에 분포 기입.
+    """
+    import time as _time
+    uid_to_row = build_uid_row_map(ws)
+
+    account_pages = []
+    for acc in accounts:
+        first = call_invitee_list_page(acc, page=1, limit=100, periodType="total")
+        if first.get("code") != "0":
+            if status_area:
+                status_area.warning(
+                    f"{acc['name']} 첫 페이지 호출 실패: {first.get('msg')}"
+                )
+            account_pages.append((acc, 0, None))
+            continue
+        total = int(first.get("totalPage", 1))
+        account_pages.append((acc, total, first))
+
+    total_pages_all = sum(p for _, p, _ in account_pages)
+    if total_pages_all == 0:
+        return {"matched": 0, "pages_done": 0, "failed_pages": []}
+
+    matched_map = {}      # uid -> depAmt
+    pending = {}
+    failed_pages = []
+    pages_done = 0
+    start = _time.time()
+
+    for acc, total, first in account_pages:
+        if total == 0:
+            continue
+
+        pages_to_iter = [(1, first)]
+        for page in range(2, total + 1):
+            pages_to_iter.append((page, None))
+
+        for page_num, cached_resp in pages_to_iter:
+            resp = cached_resp if cached_resp is not None else \
+                call_invitee_list_page(acc, page=page_num, limit=100, periodType="total")
+
+            if resp.get("code") == "0":
+                for r in resp.get("data", []):
+                    uid = str(r.get("uid", "")).strip()
+                    if uid in target_uids:
+                        dep = _safe_float(r.get("depAmt"))
+                        matched_map[uid] = dep
+                        pending[uid] = dep
+            else:
+                failed_pages.append((acc["name"], page_num))
+
+            pages_done += 1
+
+            if pages_done % 5 == 0 or pages_done == total_pages_all:
+                pct = pages_done / total_pages_all
+                elapsed = _time.time() - start
+                eta = (elapsed / pct - elapsed) if pct > 0 else 0
+                msg = (f"💰 {acc['name']} · 페이지 {pages_done}/{total_pages_all} "
+                       f"· 매칭 {len(matched_map)}명 "
+                       f"· 경과 {int(elapsed)}초 · 남음 약 {int(eta)}초")
+                if progress_bar is not None:
+                    progress_bar.progress(pct, text=msg)
+                if status_area is not None:
+                    status_area.markdown(msg)
+
+            if pages_done % chunk_pages == 0 and pending:
+                try:
+                    _save_deposit_chunk(ws, pending, uid_to_row)
+                    pending = {}
+                except Exception as e:
+                    if status_area:
+                        status_area.warning(f"중간 저장 실패 (재시도 예정): {e}")
+
+            _time.sleep(0.05)
+
+    if pending:
+        _save_deposit_chunk(ws, pending, uid_to_row)
+
+    # 분포 기입
     try:
-        all_deposits = [v["dep"] for v in matched_map.values()]
+        all_deposits = list(matched_map.values())
         _write_deposit_distribution(ws, all_deposits, uid_to_row)
     except Exception as e:
         if status_area:
@@ -560,7 +652,6 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
         "matched": len(matched_map),
         "pages_done": pages_done,
         "failed_pages": failed_pages,
-        "updated_at": now_str,
     }
 
 
@@ -717,6 +808,56 @@ with st.expander(f"📡 최근 30일 거래량 스캔 — 마지막 갱신: {_la
                         else f"실패한 페이지: {result['failed_pages']}"
                     )
                     st.caption("실패 페이지가 있으면 다시 스캔하면 이어서 채워집니다.")
+            except Exception as e:
+                st.error(f"스캔 실패: {e}")
+
+
+# ─── 💰 누적 입금액 스캔 ───
+_deposit_values = [
+    info.get("누적 입금액", "").strip()
+    for uid, info in ledger.items()
+    if uid in scan_target_uids
+]
+_deposit_filled = sum(1 for v in _deposit_values if v and v != "0" and v != "0.00")
+with st.expander(f"💰 누적 입금액 스캔 (periodType=total) — L열 채워짐: {_deposit_filled}/{len(scan_target_uids)}"):
+    st.caption(
+        f"트레이딩룸 회원 **{len(scan_target_uids)}명**의 **전체 누적 입금액**을 "
+        f"OKX에서 전체 스캔해서 시트 L열에 저장합니다. "
+        f"7~13분 정도 걸리며, 100페이지마다 즉시 저장. 끝나면 L열 하단에 분포 자동 기입. "
+        f"자주 돌릴 필요 없고 주 2회 정도로 충분함."
+    )
+
+    if st.button("💰 지금 스캔 (누적 입금액)", type="primary", key="scan_deposit_btn"):
+        if not scan_target_uids:
+            st.warning("트레이딩룸 회원이 없어 스캔할 대상이 없어요.")
+        else:
+            try:
+                ws = get_worksheet()
+                progress_bar2 = st.progress(0.0, text="준비 중...")
+                status_area2 = st.empty()
+
+                result = scan_total_deposits(
+                    accounts, scan_target_uids, ws,
+                    chunk_pages=100,
+                    progress_bar=progress_bar2,
+                    status_area=status_area2,
+                )
+
+                progress_bar2.progress(1.0, text="✅ 스캔 완료")
+                load_ledger.clear()
+                st.success(
+                    f"✅ 누적 입금액 스캔 완료 · 매칭 {result['matched']}명 저장 · "
+                    f"페이지 {result['pages_done']}개 처리 · "
+                    f"실패 페이지 {len(result['failed_pages'])}개"
+                )
+                if result["failed_pages"]:
+                    st.warning(
+                        f"실패한 페이지: {result['failed_pages'][:20]}..."
+                        if len(result["failed_pages"]) > 20
+                        else f"실패한 페이지: {result['failed_pages']}"
+                    )
+                    st.caption("실패 페이지가 있으면 다시 스캔하면 이어서 채워집니다.")
+                st.info("L열 하단에 분포 기입됨. 시트 열어서 확인하고 커트라인 정하기.")
             except Exception as e:
                 st.error(f"스캔 실패: {e}")
 
