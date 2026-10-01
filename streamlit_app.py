@@ -154,14 +154,14 @@ def _check_uid(uid, account):
         return {"code": "error", "msg": f"응답 파싱 실패: {e}"}
 
 
-def call_invitee_list_page(account, page=1, limit=100):
-    """/list 엔드포인트 한 페이지 뽑기 (last_30d 기준)."""
+def call_invitee_list_page(account, page=1, limit=100, periodType="last_30d"):
+    """/list 엔드포인트 한 페이지 뽑기."""
     from urllib.parse import urlencode
     timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
     query = urlencode({
         "limit": str(limit),
         "page": str(page),
-        "periodType": "last_30d",
+        "periodType": periodType,
     })
     path = f"/api/v5/affiliate/invitee/list?{query}"
     sig = _signature(timestamp, "GET", path, account["secret_key"])
@@ -604,6 +604,26 @@ with col_btn:
     if st.button("🔄 대장 새로고침"):
         load_ledger.clear()
         st.rerun()
+
+# ─── [임시] /list 응답 raw 확인 (depAmt 필드 검증용) ───
+with st.expander("🧪 [임시] /list raw 응답 확인 (depAmt 필드 검증)"):
+    st.caption(
+        "periodType 바꿔가며 /list 응답을 그대로 보여줌. "
+        "depAmt 필드가 periodType에 영향받는지, 어떤 periodType에서도 전체 누적인지 확인용."
+    )
+    col1, col2 = st.columns(2)
+    with col1:
+        test_pt = st.selectbox("periodType",
+            ["last_30d", "total", "this_month", "last_month", "last_7d", "today", "this_week"],
+            key="test_pt")
+    with col2:
+        test_page_n = st.number_input("page", min_value=1, value=1, key="test_page_n")
+    if st.button("🧪 호출", key="test_depamt_btn"):
+        for acc in accounts:
+            st.markdown(f"**계정 {acc['name']} / periodType={test_pt} / page={test_page_n}**")
+            with st.spinner("호출 중..."):
+                result = call_invitee_list_page(acc, page=int(test_page_n), limit=3, periodType=test_pt)
+            st.json(result)
 
 # ─── 📡 최근 30일 거래량 스캔 ───
 # 스캔 대상: 통합대장에서 트레이딩룸 관련 UID만 매칭
