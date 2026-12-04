@@ -956,20 +956,23 @@ def lookup_ohayo_wallet_volume(wallet):
     """
     사내 서버로 오하요 지갑의 최근 30일 거래량 조회.
     Returns dict:
-      status: "ok" | "not_registered" | "ambiguous" | "not_in_list"
-              | "calculating" | "error"
-      volume30: float|None   (status=ok 일 때만 의미, null이면 "조회 실패")
-      trade_count: int|None
-      last_trade_at: int|None  (ms epoch)
-      period_to: str|None      (ISO 날짜/시각 등 그대로)
-      message: str             (화면 표시용 보조 메시지, 없으면 "")
+      status: "ok" | "ok_partial" | "no_volume" | "not_registered"
+              | "ambiguous" | "not_in_list" | "calculating"
+              | "timeout" | "bad_gateway" | "error"
+      volume30, trade_count, last_trade_at, period_to: 응답값 (실패 시 None)
+      volume_status: "ready" | "partial" | ... | None  (서버 응답의 volumeStatus)
+      elapsed_sec: float  (실제 요청에 걸린 시간)
+      message: str
     """
+    import time as _time
     out = {
         "status": "error",
         "volume30": None,
         "trade_count": None,
         "last_trade_at": None,
         "period_to": None,
+        "volume_status": None,
+        "elapsed_sec": 0.0,
         "message": "",
     }
 
@@ -979,6 +982,7 @@ def lookup_ohayo_wallet_volume(wallet):
         out["message"] = "REPORT_KEY 미설정"
         return out
 
+    start = _time.time()
     try:
         res = requests.post(
             OHAYO_WALLET_VOLUME_URL,
@@ -987,14 +991,23 @@ def lookup_ohayo_wallet_volume(wallet):
                 "Content-Type": "application/json",
                 "X-Report-Key": key,
             },
-            timeout=15,
+            timeout=90,
         )
-    except (requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
+    except requests.exceptions.Timeout:
+        out["status"] = "timeout"
+        out["elapsed_sec"] = _time.time() - start
+        return out
+    except (requests.exceptions.ConnectionError,
             requests.exceptions.RequestException,
             Exception):
+        out["elapsed_sec"] = _time.time() - start
         return out  # status=error
 
+    out["elapsed_sec"] = _time.time() - start
+
+    if res.status_code == 502:
+        out["status"] = "bad_gateway"
+        return out
     if res.status_code == 503:
         out["status"] = "calculating"
         return out
@@ -1009,12 +1022,17 @@ def lookup_ohayo_wallet_volume(wallet):
     if not isinstance(data, dict):
         return out
 
-    # period.to 추출 (있으면)
+    # period.to 추출
     period = data.get("period")
     if isinstance(period, dict):
         pt = period.get("to")
         if isinstance(pt, (str, int, float)):
             out["period_to"] = pt
+
+    # volumeStatus 추출
+    vs = data.get("volumeStatus")
+    if isinstance(vs, str):
+        out["volume_status"] = vs
 
     # registered=false → 우리 코드 가입 아님
     if data.get("registered") is False:
@@ -1029,7 +1047,6 @@ def lookup_ohayo_wallet_volume(wallet):
         out["status"] = "not_in_list"
         return out
     if matched == "ok":
-        out["status"] = "ok"
         # volume30
         v = data.get("volume30")
         try:
@@ -1045,15 +1062,23 @@ def lookup_ohayo_wallet_volume(wallet):
             out["trade_count"] = int(tc) if tc is not None else None
         except (ValueError, TypeError):
             out["trade_count"] = None
-        # last_trade_at (ms epoch 또는 iso. 숫자만 파싱, iso면 그대로 문자열 저장)
+        # last_trade_at
         lt = data.get("lastTradeAt")
         if isinstance(lt, (int, float)):
             out["last_trade_at"] = lt
         elif isinstance(lt, str):
             out["last_trade_at"] = lt
+
+        # 상태 결정
+        if out["volume30"] is None:
+            # 거래량만 못 받은 상태 (null 응답)
+            out["status"] = "no_volume"
+        elif out["volume_status"] and out["volume_status"] != "ready":
+            out["status"] = "ok_partial"
+        else:
+            out["status"] = "ok"
         return out
 
-    # matched가 위 중 아무것도 아니면 error 처리
     return out
 
 
@@ -1816,13 +1841,27 @@ if st.session_state.get("ohayo_last_result"):
         except Exception:
             return "조회 실패"
 
-    if status == "ok":
+    if status in ("ok", "ok_partial"):
+        vol_display = _fmt_money_o(o["volume30"])
+        if status == "ok_partial":
+            vol_display = f"{vol_display}  ⚠️ 오하요 계산 중, 바뀔 수 있음"
         rows_o = [
-            {"항목": "오하요 거래량 (최근 30일)", "값": _fmt_money_o(o["volume30"])},
+            {"항목": "오하요 거래량 (최근 30일)", "값": vol_display},
             {"항목": "거래 횟수", "값": str(o["trade_count"]) if o["trade_count"] is not None else "-"},
             {"항목": "마지막 거래 (KST)", "값": _fmt_last_trade(o["last_trade_at"])},
         ]
         st.dataframe(pd.DataFrame(rows_o), use_container_width=True, hide_index=True)
+        if status == "ok_partial":
+            st.caption("⚠️ 서버가 아직 거래량 계산을 끝내지 못했습니다 (volumeStatus=partial). 잠시 뒤 다시 조회하면 확정값이 나옵니다.")
+    elif status == "no_volume":
+        # 거래 횟수/마지막 거래는 있을 수 있으니 같이 보여줌
+        rows_o = [
+            {"항목": "오하요 거래량 (최근 30일)", "값": "집계 대기 중 (서버가 금액을 아직 못 보냄)"},
+            {"항목": "거래 횟수", "값": str(o["trade_count"]) if o["trade_count"] is not None else "-"},
+            {"항목": "마지막 거래 (KST)", "값": _fmt_last_trade(o["last_trade_at"])},
+        ]
+        st.dataframe(pd.DataFrame(rows_o), use_container_width=True, hide_index=True)
+        st.info("거래량 금액만 아직 집계되지 않았습니다 (null 응답). 거래 횟수/마지막 거래는 위 표 참고.")
     elif status == "not_registered":
         st.info("우리 코드(BULDANTA) 가입 아님")
     elif status == "ambiguous":
@@ -1830,8 +1869,16 @@ if st.session_state.get("ohayo_last_result"):
     elif status == "not_in_list":
         st.info("가입은 확인됐으나 30일 목록에 없음")
     elif status == "calculating":
-        st.warning("오하요 계산 중, 1~2분 뒤 다시")
+        st.warning("오하요 계산 중 (서버 503), 1~2분 뒤 다시 조회")
+    elif status == "bad_gateway":
+        st.error("서버 연결 오류 (502 Bad Gateway) — 잠시 뒤 다시 조회")
+    elif status == "timeout":
+        st.warning("서버 응답 시간 초과 — 재배포 직후일 수 있음. 잠시 뒤 다시 조회")
     else:
-        st.error("조회 실패")
+        st.error("조회 실패 (알 수 없는 오류)")
+
+    # 응답이 유난히 오래 걸렸으면 안내 (재배포 직후 등)
+    if o.get("elapsed_sec", 0) >= 30 and status not in ("timeout",):
+        st.caption(f"⏱️ 이번 조회에 {o['elapsed_sec']:.0f}초 걸렸습니다 (서버 깨우는 중일 수 있음). 다음 조회부턴 빨라집니다.")
 
 st.caption("※ 현재 잔고는 OKX가 추천인에게 제공하지 않아 표시할 수 없어요. 대신 누적 입금액을 보여줍니다.")
