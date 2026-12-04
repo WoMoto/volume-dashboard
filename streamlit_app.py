@@ -946,6 +946,118 @@ def lookup_hyperliquid(wallet):
 
 
 # ═══════════════════════════════════════════
+# 오하요 (불장단타왕) 지갑 거래량 조회 — 사내 서버 경유
+# ═══════════════════════════════════════════
+
+OHAYO_WALLET_VOLUME_URL = "https://www.buldan.xyz/api/admin/ohayo-wallet-volume"
+
+
+def lookup_ohayo_wallet_volume(wallet):
+    """
+    사내 서버로 오하요 지갑의 최근 30일 거래량 조회.
+    Returns dict:
+      status: "ok" | "not_registered" | "ambiguous" | "not_in_list"
+              | "calculating" | "error"
+      volume30: float|None   (status=ok 일 때만 의미, null이면 "조회 실패")
+      trade_count: int|None
+      last_trade_at: int|None  (ms epoch)
+      period_to: str|None      (ISO 날짜/시각 등 그대로)
+      message: str             (화면 표시용 보조 메시지, 없으면 "")
+    """
+    out = {
+        "status": "error",
+        "volume30": None,
+        "trade_count": None,
+        "last_trade_at": None,
+        "period_to": None,
+        "message": "",
+    }
+
+    try:
+        key = st.secrets["REPORT_KEY"]
+    except Exception:
+        out["message"] = "REPORT_KEY 미설정"
+        return out
+
+    try:
+        res = requests.post(
+            OHAYO_WALLET_VOLUME_URL,
+            json={"wallet": wallet.strip()},
+            headers={
+                "Content-Type": "application/json",
+                "X-Report-Key": key,
+            },
+            timeout=15,
+        )
+    except (requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.RequestException,
+            Exception):
+        return out  # status=error
+
+    if res.status_code == 503:
+        out["status"] = "calculating"
+        return out
+    if res.status_code != 200:
+        return out  # status=error
+
+    try:
+        data = res.json()
+    except (ValueError, Exception):
+        return out
+
+    if not isinstance(data, dict):
+        return out
+
+    # period.to 추출 (있으면)
+    period = data.get("period")
+    if isinstance(period, dict):
+        pt = period.get("to")
+        if isinstance(pt, (str, int, float)):
+            out["period_to"] = pt
+
+    # registered=false → 우리 코드 가입 아님
+    if data.get("registered") is False:
+        out["status"] = "not_registered"
+        return out
+
+    matched = data.get("matched")
+    if matched == "ambiguous":
+        out["status"] = "ambiguous"
+        return out
+    if matched == "not_in_list":
+        out["status"] = "not_in_list"
+        return out
+    if matched == "ok":
+        out["status"] = "ok"
+        # volume30
+        v = data.get("volume30")
+        try:
+            vf = float(v) if v is not None else None
+            if vf is not None and (vf != vf or vf == float("inf") or vf == float("-inf")):
+                vf = None
+            out["volume30"] = vf
+        except (ValueError, TypeError):
+            out["volume30"] = None
+        # trade_count
+        tc = data.get("tradeCount")
+        try:
+            out["trade_count"] = int(tc) if tc is not None else None
+        except (ValueError, TypeError):
+            out["trade_count"] = None
+        # last_trade_at (ms epoch 또는 iso. 숫자만 파싱, iso면 그대로 문자열 저장)
+        lt = data.get("lastTradeAt")
+        if isinstance(lt, (int, float)):
+            out["last_trade_at"] = lt
+        elif isinstance(lt, str):
+            out["last_trade_at"] = lt
+        return out
+
+    # matched가 위 중 아무것도 아니면 error 처리
+    return out
+
+
+# ═══════════════════════════════════════════
 # 메인
 # ═══════════════════════════════════════════
 
@@ -1565,7 +1677,7 @@ st.subheader("🟣 하이퍼리퀴드(오하요) 지갑 조회")
 st.caption(
     "하이퍼리퀴드 체인의 공개 조회 API로 지갑 정보를 가져옵니다. "
     "오하요 외부 거래(다른 프론트엔드에서 한 거래)도 전부 포함된 **하이퍼리퀴드 전체 거래량**입니다. "
-    "트레이딩룸 심사 자동 판정은 하지 않습니다."
+    "**트레이딩룸 심사에는 하이퍼리퀴드 전체 거래량이 아니라 아래의 '오하요 거래량 (최근 30일)' 값을 씁니다.**"
 )
 
 hl_wallet_input = st.text_input(
@@ -1578,6 +1690,7 @@ hl_wallet_input = st.text_input(
 if st.button("🔎 지갑 조회", key="hl_lookup_btn"):
     # 이전 결과 먼저 비우기 (주소 형식 오류일 때 묵은 결과 남지 않게)
     st.session_state.pop("hl_last_result", None)
+    st.session_state.pop("ohayo_last_result", None)
 
     wallet_clean = hl_wallet_input.strip()
     if not wallet_clean:
@@ -1585,11 +1698,15 @@ if st.button("🔎 지갑 조회", key="hl_lookup_btn"):
     elif not _is_valid_evm_address(wallet_clean):
         st.error("0x로 시작하는 42자(0x + 16진수 40자리) 주소를 입력하세요.")
     else:
-        with st.spinner("하이퍼리퀴드 조회 중..."):
+        with st.spinner("하이퍼리퀴드 + 오하요 조회 중..."):
             hl_res = lookup_hyperliquid(wallet_clean)
+            ohayo_res = lookup_ohayo_wallet_volume(wallet_clean)
         hl_res["wallet"] = wallet_clean
         hl_res["queried_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+        ohayo_res["wallet"] = wallet_clean
+        ohayo_res["queried_at"] = hl_res["queried_at"]
         st.session_state["hl_last_result"] = hl_res
+        st.session_state["ohayo_last_result"] = ohayo_res
 
 if st.session_state.get("hl_last_result"):
     r = st.session_state["hl_last_result"]
@@ -1642,4 +1759,79 @@ if st.session_state.get("hl_last_result"):
         if not r["fills_ok"]:
             failed.append("체결 내역")
         st.warning(f"일부 조회 실패: {', '.join(failed)}. 잠시 후 다시 시도해보세요.")
+
+# ─── 오하요 거래량 (최근 30일) ───
+if st.session_state.get("ohayo_last_result"):
+    o = st.session_state["ohayo_last_result"]
+    st.markdown("#### 오하요 거래량 (최근 30일)")
+
+    # period.to가 있으면 "기준: <하루 전> 까지" 작게 표시
+    if o.get("period_to"):
+        pt = o["period_to"]
+        base_label = None
+        try:
+            # ms epoch 숫자
+            if isinstance(pt, (int, float)):
+                dt = datetime.fromtimestamp(pt / 1000, tz=timezone.utc).astimezone(KST)
+            else:
+                # ISO 문자열
+                s = str(pt).rstrip("Z")
+                try:
+                    dt = datetime.fromisoformat(s)
+                except ValueError:
+                    dt = datetime.fromisoformat(s[:19])
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.astimezone(KST)
+            base = (dt - timedelta(days=1)).strftime("%Y-%m-%d")
+            base_label = f"기준: {base}까지"
+        except Exception:
+            base_label = f"기준: {pt}"
+        if base_label:
+            st.caption(base_label)
+
+    status = o.get("status")
+
+    def _fmt_money_o(v):
+        if v is None:
+            return "조회 실패"
+        return f"${v:,.2f}"
+
+    def _fmt_last_trade(v):
+        if v is None:
+            return "-"
+        try:
+            if isinstance(v, (int, float)):
+                dt = datetime.fromtimestamp(v / 1000, tz=timezone.utc).astimezone(KST)
+            else:
+                s = str(v).rstrip("Z")
+                try:
+                    dt = datetime.fromisoformat(s)
+                except ValueError:
+                    dt = datetime.fromisoformat(s[:19])
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.astimezone(KST)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return "조회 실패"
+
+    if status == "ok":
+        rows_o = [
+            {"항목": "오하요 거래량 (최근 30일)", "값": _fmt_money_o(o["volume30"])},
+            {"항목": "거래 횟수", "값": str(o["trade_count"]) if o["trade_count"] is not None else "-"},
+            {"항목": "마지막 거래 (KST)", "값": _fmt_last_trade(o["last_trade_at"])},
+        ]
+        st.dataframe(pd.DataFrame(rows_o), use_container_width=True, hide_index=True)
+    elif status == "not_registered":
+        st.info("우리 코드(BULDANTA) 가입 아님")
+    elif status == "ambiguous":
+        st.warning("같은 모양 주소가 여러 명이라 자동 확인 불가 — 관리자 확인")
+    elif status == "not_in_list":
+        st.info("가입은 확인됐으나 30일 목록에 없음")
+    elif status == "calculating":
+        st.warning("오하요 계산 중, 1~2분 뒤 다시")
+    else:
+        st.error("조회 실패")
+
 st.caption("※ 현재 잔고는 OKX가 추천인에게 제공하지 않아 표시할 수 없어요. 대신 누적 입금액을 보여줍니다.")
