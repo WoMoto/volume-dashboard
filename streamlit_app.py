@@ -42,6 +42,9 @@ COL_LAST_30D_VOL = 10       # J
 COL_LAST_30D_UPDATED = 11   # K
 COL_DEPOSIT = 12            # L (누적 입금액)
 
+# 누적 입금액 하이라이트 임계값 (이 금액 이상이면 L열 셀 노란색 하이라이트)
+DEPOSIT_HIGHLIGHT_THRESHOLD = 10_000
+
 LEDGER_COLS = [
     "트뷰 닉네임", "구분", "트레이딩룸 입장일", "입장시드",
     "지표 지급날짜", "실제 입장확인", "제외일", "텔레그램 아이디",
@@ -468,6 +471,69 @@ def _write_deposit_distribution(ws, deposits, uid_to_row):
         ws.batch_update(updates)
 
 
+def _highlight_deposit_cells(ws, matched_map, uid_to_row,
+                             threshold=DEPOSIT_HIGHLIGHT_THRESHOLD):
+    """
+    L열 값이 threshold 이상인 셀을 노란색으로 하이라이트.
+    매 호출마다 L열 전체 배경색을 먼저 초기화 → 임계값 넘긴 셀만 색칠.
+    """
+    if not uid_to_row:
+        return 0
+    sheet_id = ws.id
+    max_row = max(uid_to_row.values())
+
+    requests_body = []
+    # 1. L열 전체 (데이터 영역 + 분포 여유 공간) 배경색 초기화
+    requests_body.append({
+        "repeatCell": {
+            "range": {
+                "sheetId": sheet_id,
+                "startRowIndex": 1,  # 2행부터 (헤더 제외)
+                "endRowIndex": max_row + 50,  # 분포 영역까지 포함 여유있게
+                "startColumnIndex": 11,  # L열 (0-based)
+                "endColumnIndex": 12,
+            },
+            "cell": {
+                "userEnteredFormat": {
+                    "backgroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0}
+                }
+            },
+            "fields": "userEnteredFormat.backgroundColor"
+        }
+    })
+
+    # 2. threshold 넘긴 셀만 노랑 하이라이트
+    highlighted = 0
+    for uid, dep in matched_map.items():
+        if dep < threshold:
+            continue
+        row = uid_to_row.get(uid)
+        if row is None:
+            continue
+        requests_body.append({
+            "repeatCell": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": row - 1,
+                    "endRowIndex": row,
+                    "startColumnIndex": 11,
+                    "endColumnIndex": 12,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": {"red": 1.0, "green": 0.95, "blue": 0.6}
+                    }
+                },
+                "fields": "userEnteredFormat.backgroundColor"
+            }
+        })
+        highlighted += 1
+
+    if requests_body:
+        ws.spreadsheet.batch_update({"requests": requests_body})
+    return highlighted
+
+
 def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
                           progress_bar=None, status_area=None):
     """
@@ -648,10 +714,19 @@ def scan_total_deposits(accounts, target_uids, ws, chunk_pages=100,
         if status_area:
             status_area.warning(f"분포 기입 실패: {e}")
 
+    # 임계값 이상 셀 하이라이트
+    highlighted = 0
+    try:
+        highlighted = _highlight_deposit_cells(ws, matched_map, uid_to_row)
+    except Exception as e:
+        if status_area:
+            status_area.warning(f"하이라이트 실패: {e}")
+
     return {
         "matched": len(matched_map),
         "pages_done": pages_done,
         "failed_pages": failed_pages,
+        "highlighted": highlighted,
     }
 
 
@@ -722,6 +797,152 @@ def aggregate_flow(dates_in, period="week"):
         prev_i = i
         b = next_bucket(b)
     return rows
+
+
+# ═══════════════════════════════════════════
+# 하이퍼리퀴드 (오하요) 지갑 조회
+# ═══════════════════════════════════════════
+
+HYPERLIQUID_API_URL = "https://api.hyperliquid.xyz/info"
+
+
+def _is_valid_evm_address(addr):
+    """0x로 시작하는 42자 (0x + 16진수 40자리) EVM 주소 검증."""
+    import re
+    if not isinstance(addr, str):
+        return False
+    return bool(re.match(r'^0x[0-9a-fA-F]{40}$', addr.strip()))
+
+
+def _hl_post(body):
+    """하이퍼리퀴드 info 엔드포인트 POST. 타임아웃 10초.
+    네트워크 오류·타임아웃·non-200·JSON 디코딩 실패 모두 None 반환."""
+    try:
+        res = requests.post(
+            HYPERLIQUID_API_URL,
+            json=body,
+            headers={"Content-Type": "application/json"},
+            timeout=10,
+        )
+    except (requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.RequestException,
+            Exception):
+        return None
+    if res.status_code != 200:
+        return None
+    try:
+        return res.json()
+    except (ValueError, Exception):
+        return None
+
+
+def _hl_parse_portfolio(data):
+    """
+    portfolio 응답에서 month vlm / allTime vlm / 계정 가치 추출.
+    응답은 [["day", {...}], ["week", {...}], ["month", {...}], ["allTime", {...}]] 형태.
+    각 항목에 vlm (문자열) 과 accountValueHistory ([[ts, value], ...]) 있음.
+    실패 시 각 필드가 None (조회 실패 표시용).
+    """
+    result = {
+        "month_vlm": None,
+        "all_time_vlm": None,
+        "account_value": None,
+    }
+    if not isinstance(data, list):
+        return result
+
+    def _to_float_or_none(v):
+        try:
+            f = float(v)
+        except (ValueError, TypeError):
+            return None
+        # NaN / inf 걸러내기
+        if f != f or f == float("inf") or f == float("-inf"):
+            return None
+        return f
+
+    periods = {}
+    for item in data:
+        if isinstance(item, list) and len(item) == 2:
+            periods[item[0]] = item[1]
+
+    month = periods.get("month")
+    if isinstance(month, dict):
+        result["month_vlm"] = _to_float_or_none(month.get("vlm"))
+
+    alltime = periods.get("allTime")
+    if isinstance(alltime, dict):
+        result["all_time_vlm"] = _to_float_or_none(alltime.get("vlm"))
+
+    # 계정 가치: allTime 우선, 없으면 month/week/day의 accountValueHistory 마지막 값
+    for key in ("allTime", "month", "week", "day"):
+        p = periods.get(key)
+        if isinstance(p, dict):
+            hist = p.get("accountValueHistory")
+            if isinstance(hist, list) and hist:
+                last = hist[-1]
+                if isinstance(last, list) and len(last) == 2:
+                    av = _to_float_or_none(last[1])
+                    if av is not None:
+                        result["account_value"] = av
+                        break
+    return result
+
+
+def _hl_parse_last_fill_time(data):
+    """
+    userFills 응답에서 time 필드의 최댓값 반환 (밀리초).
+    응답은 체결 리스트. 비어있으면 None (= 거래 없음).
+    실패(= data가 리스트가 아님)면 "error" sentinel 반환.
+    """
+    if data is None:
+        return "error"
+    if not isinstance(data, list):
+        return "error"
+    if not data:
+        return None
+    max_time = None
+    for fill in data:
+        if isinstance(fill, dict):
+            t = fill.get("time")
+            if isinstance(t, (int, float)):
+                if max_time is None or t > max_time:
+                    max_time = t
+    return max_time
+
+
+def lookup_hyperliquid(wallet):
+    """
+    지갑 조회. portfolio + userFills 각각 호출, 부분 실패 허용.
+    Returns dict:
+      month_vlm, all_time_vlm, account_value: float|None (None = 조회 실패)
+      last_fill_ts: int|None|"error" (None = 체결 없음, "error" = 실패)
+      portfolio_ok, fills_ok: bool
+    """
+    wallet = wallet.strip().lower()
+
+    portfolio_resp = _hl_post({"type": "portfolio", "user": wallet})
+    fills_resp = _hl_post({"type": "userFills", "user": wallet})
+
+    if portfolio_resp is not None:
+        parsed = _hl_parse_portfolio(portfolio_resp)
+        portfolio_ok = True
+    else:
+        parsed = {"month_vlm": None, "all_time_vlm": None, "account_value": None}
+        portfolio_ok = False
+
+    last_ts = _hl_parse_last_fill_time(fills_resp)
+    fills_ok = last_ts != "error"
+
+    return {
+        "month_vlm": parsed["month_vlm"],
+        "all_time_vlm": parsed["all_time_vlm"],
+        "account_value": parsed["account_value"],
+        "last_fill_ts": last_ts,
+        "portfolio_ok": portfolio_ok,
+        "fills_ok": fills_ok,
+    }
 
 
 # ═══════════════════════════════════════════
@@ -824,6 +1045,7 @@ with st.expander(f"💰 누적 입금액 스캔 (periodType=total) — L열 채�
         f"트레이딩룸 회원 **{len(scan_target_uids)}명**의 **전체 누적 입금액**을 "
         f"OKX에서 전체 스캔해서 시트 L열에 저장합니다. "
         f"7~13분 정도 걸리며, 100페이지마다 즉시 저장. 끝나면 L열 하단에 분포 자동 기입. "
+        f"**${DEPOSIT_HIGHLIGHT_THRESHOLD:,} 이상인 회원은 L열 셀이 노란색으로 자동 하이라이트됩니다.** "
         f"자주 돌릴 필요 없고 주 2회 정도로 충분함."
     )
 
@@ -848,7 +1070,8 @@ with st.expander(f"💰 누적 입금액 스캔 (periodType=total) — L열 채�
                 st.success(
                     f"✅ 누적 입금액 스캔 완료 · 매칭 {result['matched']}명 저장 · "
                     f"페이지 {result['pages_done']}개 처리 · "
-                    f"실패 페이지 {len(result['failed_pages'])}개"
+                    f"실패 페이지 {len(result['failed_pages'])}개 · "
+                    f"${DEPOSIT_HIGHLIGHT_THRESHOLD:,} 이상 하이라이트 {result.get('highlighted', 0)}명"
                 )
                 if result["failed_pages"]:
                     st.warning(
@@ -1085,6 +1308,7 @@ if st.button("조회", type="primary"):
             progress.progress((i + 1) / len(uids), text=f"조회 중... ({i+1}/{len(uids)})")
         progress.empty()
         st.session_state["last_results"] = results
+
 
 # ─── 조회 결과 ───
 if st.session_state.get("last_results"):
@@ -1335,4 +1559,87 @@ if st.session_state.get("last_results"):
                 except Exception as e:
                     st.error(f"처리 실패: {e}")
 
+# ─── 🟣 하이퍼리퀴드(오하요) 지갑 조회 ───
+st.divider()
+st.subheader("🟣 하이퍼리퀴드(오하요) 지갑 조회")
+st.caption(
+    "하이퍼리퀴드 체인의 공개 조회 API로 지갑 정보를 가져옵니다. "
+    "오하요 외부 거래(다른 프론트엔드에서 한 거래)도 전부 포함된 **하이퍼리퀴드 전체 거래량**입니다. "
+    "트레이딩룸 심사 자동 판정은 하지 않습니다."
+)
+
+hl_wallet_input = st.text_input(
+    "지갑 주소 (0x + 16진수 40자리)",
+    value="",
+    placeholder="0x0000000000000000000000000000000000000000",
+    key="hl_wallet_input",
+)
+
+if st.button("🔎 지갑 조회", key="hl_lookup_btn"):
+    # 이전 결과 먼저 비우기 (주소 형식 오류일 때 묵은 결과 남지 않게)
+    st.session_state.pop("hl_last_result", None)
+
+    wallet_clean = hl_wallet_input.strip()
+    if not wallet_clean:
+        st.warning("지갑 주소를 입력하세요.")
+    elif not _is_valid_evm_address(wallet_clean):
+        st.error("0x로 시작하는 42자(0x + 16진수 40자리) 주소를 입력하세요.")
+    else:
+        with st.spinner("하이퍼리퀴드 조회 중..."):
+            hl_res = lookup_hyperliquid(wallet_clean)
+        hl_res["wallet"] = wallet_clean
+        hl_res["queried_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+        st.session_state["hl_last_result"] = hl_res
+
+if st.session_state.get("hl_last_result"):
+    r = st.session_state["hl_last_result"]
+
+    def _fmt_money(v):
+        if v is None:
+            return "조회 실패"
+        return f"${v:,.2f}"
+
+    def _fmt_last_fill(ts):
+        if ts == "error":
+            return "조회 실패"
+        if ts is None:
+            return "-"
+        try:
+            dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc).astimezone(KST)
+            return dt.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return "조회 실패"
+
+    all_zero_no_fills = (
+        r["portfolio_ok"] and r["fills_ok"]
+        and r["month_vlm"] == 0
+        and r["all_time_vlm"] == 0
+        and r["account_value"] == 0
+        and r["last_fill_ts"] is None
+    )
+
+    st.markdown(f"**조회 지갑:** `{r['wallet']}`  ·  **조회 시각 (KST):** {r['queried_at']}")
+
+    rows = [
+        {"항목": "하이퍼리퀴드 전체 거래량 — 최근 한 달 (하이퍼리퀴드 제공값)",
+         "값": _fmt_money(r["month_vlm"])},
+        {"항목": "하이퍼리퀴드 전체 거래량 — 전체기간",
+         "값": _fmt_money(r["all_time_vlm"])},
+        {"항목": "계정 가치 (하이퍼리퀴드 제공값)",
+         "값": _fmt_money(r["account_value"])},
+        {"항목": "마지막 거래 시각 (KST)",
+         "값": _fmt_last_fill(r["last_fill_ts"])},
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    if all_zero_no_fills:
+        st.info("거래 기록 없음 — 주소를 다시 확인하세요.")
+
+    if not r["portfolio_ok"] or not r["fills_ok"]:
+        failed = []
+        if not r["portfolio_ok"]:
+            failed.append("포트폴리오")
+        if not r["fills_ok"]:
+            failed.append("체결 내역")
+        st.warning(f"일부 조회 실패: {', '.join(failed)}. 잠시 후 다시 시도해보세요.")
 st.caption("※ 현재 잔고는 OKX가 추천인에게 제공하지 않아 표시할 수 없어요. 대신 누적 입금액을 보여줍니다.")
