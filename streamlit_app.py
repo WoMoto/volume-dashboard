@@ -625,6 +625,78 @@ def scan_last_30d_volumes(accounts, target_uids, ws, chunk_pages=100,
     }
 
 
+def scan_ohayo_wallets_30d(wallets, ws, progress_bar=None, status_area=None):
+    """
+    오하요 지갑 리스트의 최근 30일 거래량을 사내 서버에서 1건씩 조회해
+    J열(최근 30일 거래량) + K열(갱신일시)에 저장.
+    실패/no_volume/not_registered는 J열을 건드리지 않음.
+    """
+    import time as _time
+    if not wallets:
+        return {"matched": 0, "failed": 0, "skipped": 0, "errors": []}
+
+    now_str = datetime.now(KST).strftime("%Y. %m. %d %H:%M")
+    uid_to_row = build_uid_row_map(ws)
+
+    matched = 0
+    failed = 0
+    skipped = 0
+    errors = []
+    total = len(wallets)
+    start = _time.time()
+    pending = {}
+
+    for i, w in enumerate(wallets, start=1):
+        try:
+            res = lookup_ohayo_wallet_volume(w)
+        except Exception as e:
+            failed += 1
+            errors.append((w, f"예외: {e}"))
+            res = None
+
+        if res is not None:
+            s = res.get("status")
+            if s in ("ok", "ok_partial") and res.get("volume30") is not None:
+                pending[w] = res["volume30"]
+                matched += 1
+            elif s in ("not_registered", "ambiguous", "not_in_list", "no_volume"):
+                skipped += 1
+            else:
+                # timeout, bad_gateway, calculating, error
+                failed += 1
+                errors.append((w, s))
+
+        if i % 5 == 0 or i == total:
+            elapsed = _time.time() - start
+            eta = (elapsed / i * total - elapsed) if i > 0 else 0
+            msg = (f"🟣 오하요 · {i}/{total} "
+                   f"· 매칭 {matched}명 · 건너뜀 {skipped} · 실패 {failed} "
+                   f"· 경과 {int(elapsed)}초 · 남음 약 {int(eta)}초")
+            if progress_bar is not None:
+                progress_bar.progress(i / total, text=msg)
+            if status_area is not None:
+                status_area.markdown(msg)
+
+        if len(pending) >= 10:
+            try:
+                _save_last_30d_chunk(ws, pending, uid_to_row, now_str)
+                pending = {}
+            except Exception as e:
+                if status_area:
+                    status_area.warning(f"중간 저장 실패 (재시도 예정): {e}")
+
+        _time.sleep(0.05)
+
+    if pending:
+        try:
+            _save_last_30d_chunk(ws, pending, uid_to_row, now_str)
+        except Exception as e:
+            if status_area:
+                status_area.warning(f"마지막 저장 실패: {e}")
+
+    return {"matched": matched, "failed": failed, "skipped": skipped, "errors": errors}
+
+
 def scan_total_deposits(accounts, target_uids, ws, chunk_pages=100,
                         progress_bar=None, status_area=None):
     """
@@ -1114,58 +1186,86 @@ with col_btn:
 # ─── 📡 최근 30일 거래량 스캔 ───
 # 스캔 대상: 통합대장에서 트레이딩룸 관련 UID만 매칭
 _today_ymd = _today_str()
-scan_target_uids = {
+_scan_all_members = {
     uid for uid, info in ledger.items()
     if info.get("구분") in ("트레이딩룸+지표", "트레이딩룸만")
 }
+# OKX UID (숫자) vs 오하요 지갑 (0x로 시작) 분리
+scan_target_uids = {u for u in _scan_all_members if not u.startswith("0x")}
+scan_target_wallets = {u for u in _scan_all_members if u.startswith("0x")}
 _updated_dates = [
     info.get("갱신일시", "").split(" ")[0]
     for uid, info in ledger.items()
-    if uid in scan_target_uids and info.get("갱신일시", "").strip()
+    if uid in _scan_all_members and info.get("갱신일시", "").strip()
 ]
 _scanned_today = sum(1 for d in _updated_dates if d == _today_ymd)
 _last_updates = sorted([d for d in _updated_dates if d], reverse=True)
 _last_scan = _last_updates[0] if _last_updates else "없음"
 
 with st.expander(f"📡 최근 30일 거래량 스캔 — 마지막 갱신: {_last_scan} "
-                 f"(오늘 갱신 {_scanned_today}/{len(scan_target_uids)})"):
+                 f"(오늘 갱신 {_scanned_today}/{len(_scan_all_members)})"):
     st.caption(
-        f"트레이딩룸 회원 **{len(scan_target_uids)}명**의 최근 30일 거래량을 "
-        f"OKX에서 전체 스캔해서 시트 J열/K열에 저장합니다. "
-        f"7~13분 정도 걸리며, 100페이지마다 시트에 즉시 저장되므로 중간에 끊겨도 그때까지 데이터는 남습니다. "
-        f"진행 중에는 이 창을 닫지 마세요."
+        f"트레이딩룸 회원 **{len(_scan_all_members)}명** "
+        f"(OKX {len(scan_target_uids)} + 오하요 {len(scan_target_wallets)})의 "
+        f"최근 30일 거래량을 각 거래소에서 전체 스캔해서 시트 J열/K열에 저장합니다. "
+        f"OKX 쪽 7~13분 + 오하요 쪽 지갑당 1~2초. "
+        f"중간에 끊겨도 그때까지 데이터는 남습니다. 진행 중에는 이 창을 닫지 마세요."
     )
 
     if st.button("🔄 지금 스캔", type="primary", key="scan_btn"):
-        if not scan_target_uids:
+        if not _scan_all_members:
             st.warning("트레이딩룸 회원이 없어 스캔할 대상이 없어요.")
         else:
             try:
                 ws = get_worksheet()
-                progress_bar = st.progress(0.0, text="준비 중...")
-                status_area = st.empty()
+                okx_result = {"matched": 0, "pages_done": 0, "failed_pages": []}
+                ohayo_result = {"matched": 0, "failed": 0, "skipped": 0, "errors": []}
 
-                result = scan_last_30d_volumes(
-                    accounts, scan_target_uids, ws,
-                    chunk_pages=100,
-                    progress_bar=progress_bar,
-                    status_area=status_area,
-                )
+                # 1) OKX 스캔
+                if scan_target_uids:
+                    st.markdown("**[1/2] OKX 스캔**")
+                    progress_bar = st.progress(0.0, text="OKX 준비 중...")
+                    status_area = st.empty()
+                    okx_result = scan_last_30d_volumes(
+                        accounts, scan_target_uids, ws,
+                        chunk_pages=100,
+                        progress_bar=progress_bar,
+                        status_area=status_area,
+                    )
+                    progress_bar.progress(1.0, text="✅ OKX 스캔 완료")
 
-                progress_bar.progress(1.0, text="✅ 스캔 완료")
+                # 2) 오하요 스캔
+                if scan_target_wallets:
+                    st.markdown("**[2/2] 오하요 스캔**")
+                    progress_bar2 = st.progress(0.0, text="오하요 준비 중...")
+                    status_area2 = st.empty()
+                    ohayo_result = scan_ohayo_wallets_30d(
+                        sorted(scan_target_wallets), ws,
+                        progress_bar=progress_bar2,
+                        status_area=status_area2,
+                    )
+                    progress_bar2.progress(1.0, text="✅ 오하요 스캔 완료")
+
                 load_ledger.clear()
                 st.success(
-                    f"✅ 스캔 완료 · 매칭 {result['matched']}명 저장 · "
-                    f"페이지 {result['pages_done']}개 처리 · "
-                    f"실패 페이지 {len(result['failed_pages'])}개"
+                    f"✅ 스캔 완료 · "
+                    f"OKX {okx_result['matched']}명 / 오하요 {ohayo_result['matched']}명 저장"
                 )
-                if result["failed_pages"]:
+                if okx_result.get("failed_pages"):
+                    fp = okx_result["failed_pages"]
                     st.warning(
-                        f"실패한 페이지: {result['failed_pages'][:20]}..."
-                        if len(result["failed_pages"]) > 20
-                        else f"실패한 페이지: {result['failed_pages']}"
+                        f"OKX 실패한 페이지: {fp[:20]}..." if len(fp) > 20
+                        else f"OKX 실패한 페이지: {fp}"
                     )
                     st.caption("실패 페이지가 있으면 다시 스캔하면 이어서 채워집니다.")
+                if ohayo_result.get("failed"):
+                    st.warning(
+                        f"오하요 실패 {ohayo_result['failed']}개 / 건너뜀 {ohayo_result['skipped']}개 "
+                        f"(건너뜀은 미가입·30일 목록에 없음 등 정상 케이스)"
+                    )
+                    if ohayo_result.get("errors"):
+                        err_preview = ohayo_result["errors"][:10]
+                        st.caption(f"실패 예: {err_preview}")
             except Exception as e:
                 st.error(f"스캔 실패: {e}")
 
@@ -1179,8 +1279,8 @@ _deposit_values = [
 _deposit_filled = sum(1 for v in _deposit_values if v and v != "0" and v != "0.00")
 with st.expander(f"💰 누적 입금액 스캔 (periodType=total) — L열 채워짐: {_deposit_filled}/{len(scan_target_uids)}"):
     st.caption(
-        f"트레이딩룸 회원 **{len(scan_target_uids)}명**의 **전체 누적 입금액**을 "
-        f"OKX에서 전체 스캔해서 시트 L열에 저장합니다. "
+        f"트레이딩룸 **OKX 회원 {len(scan_target_uids)}명**의 **전체 누적 입금액**을 "
+        f"OKX에서 전체 스캔해서 시트 L열에 저장합니다. (오하요 회원은 대상에서 제외) "
         f"7~13분 정도 걸리며, 100페이지마다 즉시 저장. 끝나면 L열 하단에 분포 자동 기입. "
         f"**${DEPOSIT_HIGHLIGHT_THRESHOLD:,} 이상인 회원은 L열 셀이 노란색으로 자동 하이라이트됩니다.** "
         f"자주 돌릴 필요 없고 주 2회 정도로 충분함."
